@@ -46,9 +46,12 @@ RANGES = {
 
 PRICE_REFRESH_SEC = 30
 HISTORY_REFRESH_SEC = 180
-# After an integer-level email, ignore that same level while premium stays
-# within this many percentage points of it. The next integer is 1 point away,
-# so this band cannot block a real move to a different level.
+# Even percents only: …, 36, 38, 40, 42, 44, …. Odd integers are not levels.
+ALERT_LEVEL_STEP = 2
+# After an even-level email, ignore that same level while premium stays
+# within this many percentage points of it. The next even level is
+# ALERT_LEVEL_STEP points away, so this band cannot block a real move
+# to a different level.
 ALERT_LEVEL_HYSTERESIS = 0.2
 
 _cache_lock = threading.Lock()
@@ -107,7 +110,7 @@ def load_alert_config() -> dict:
         smtp["ssl"] = True
     if smtp:
         cfg["smtp"] = smtp
-    # The integer-level rule replaced the old safe band. Drop leftover keys
+    # The even-level rule replaced the old safe band. Drop leftover keys
     # from alert_config.json so they cannot change alerts or the public status.
     for obsolete in (
         "low_threshold",
@@ -134,25 +137,32 @@ def _normalize_premium(value: float) -> float | None:
     return premium
 
 
-def integer_levels_crossed(prev: float, curr: float) -> list[tuple[int, str]]:
-    """Integers arrived at while moving from prev to curr, in crossing order.
+def alert_levels_crossed(prev: float, curr: float) -> list[tuple[int, str]]:
+    """Even levels arrived at while moving from prev to curr, in crossing order.
 
-    Upward: each integer k with prev < k <= curr.
-    Downward: each integer k with curr <= k < prev.
-    Landing on an integer counts. Leaving an integer that was already the
+    A level is a multiple of ALERT_LEVEL_STEP: …, 36, 38, 40, 42, 44, ….
+    Upward: each level k with prev < k <= curr.
+    Downward: each level k with curr <= k < prev.
+    Landing on a level counts. Leaving a level that was already the
     previous reading does not count as arriving there again.
+    Odd integers such as 41 and 43 are not levels.
     """
     prev_n = _normalize_premium(prev)
     curr_n = _normalize_premium(curr)
     if prev_n is None or curr_n is None or prev_n == curr_n:
         return []
+    step = ALERT_LEVEL_STEP
     if curr_n > prev_n:
         first = math.floor(prev_n) + 1
         last = math.floor(curr_n)
-        return [(level, "up") for level in range(first, last + 1)]
-    first = math.ceil(curr_n)
-    last = math.ceil(prev_n) - 1
-    return [(level, "down") for level in range(last, first - 1, -1)]
+        levels = range(first, last + 1)
+        direction = "up"
+    else:
+        first = math.ceil(curr_n)
+        last = math.ceil(prev_n) - 1
+        levels = range(last, first - 1, -1)
+        direction = "down"
+    return [(level, direction) for level in levels if level % step == 0]
 
 
 def select_level_alerts(
@@ -160,20 +170,20 @@ def select_level_alerts(
     premium: float,
     held: dict[int, str] | None = None,
 ) -> tuple[list[tuple[int, str]], dict[int, str]]:
-    """Pick integer alerts for one premium update.
+    """Pick even-level alerts for one premium update.
 
     `held` maps a level to the direction already emailed. While premium stays
     inside that level's hysteresis band, the level stays quiet — including a
     cross that only reaches the near side of the band. The later sample that
     leaves the band on the opposite side still sends the reverse alert, even
-    when the integer itself was crossed on the earlier quiet sample.
+    when the level itself was crossed on the earlier quiet sample.
     Continuing past the band in the same direction does not repeat the level.
-    A different integer is never suppressed by another level's latch.
+    A different even level is never suppressed by another level's latch.
     """
     latched = {int(level): direction for level, direction in (held or {}).items()}
     alerts: dict[int, str] = {}
 
-    for level, direction in integer_levels_crossed(prev, premium):
+    for level, direction in alert_levels_crossed(prev, premium):
         latch = latched.get(level)
         outside = abs(premium - level) >= ALERT_LEVEL_HYSTERESIS
         if latch is not None and not outside:
@@ -186,7 +196,7 @@ def select_level_alerts(
         alerts[level] = direction
 
     # A cross swallowed inside the band becomes a real alert once premium
-    # is outside that band on the other side of the integer.
+    # is outside that band on the other side of the level.
     for level, direction in list(latched.items()):
         if abs(premium - level) < ALERT_LEVEL_HYSTERESIS:
             continue
@@ -229,7 +239,7 @@ def send_alert_email(
         f"[SKHY警报] 溢价{direction_zh}到达 {level}%（当前 {premium:.2f}%）"
     )
     reason = (
-        f"ADR 溢价已{direction_zh}到达整数关卡 {level}%"
+        f"ADR 溢价已{direction_zh}到达偶数关卡 {level}%"
         f"（当前 {premium:.2f}%）"
     )
 
@@ -243,7 +253,7 @@ def send_alert_email(
         f"10×SKHY：{ten:.4f}\n"
         f"SKHYNIX：{skhynix:.4f}\n"
         f"差价（SKHYNIX−10×SKHY）：{spread:.4f} USDT\n\n"
-        f"规则：溢价每到达一个整数百分比关卡发一封邮件（上涨或下跌）\n"
+        f"规则：溢价每到达一个间隔 {ALERT_LEVEL_STEP} 个百分点的偶数关卡发一封邮件（上涨或下跌）\n"
         f"公式：溢价 = 10×SKHY / SKHYNIX − 1\n"
         f"来源：SKHY Spread Monitor\n"
     )
@@ -352,8 +362,8 @@ def alert_status_payload() -> dict:
         last_error = _alert_state.get("last_error")
     return {
         "enabled": bool(cfg.get("enabled")),
-        "rule": "integer_level",
-        "step_percent": 1,
+        "rule": "even_level",
+        "step_percent": ALERT_LEVEL_STEP,
         "hysteresis": ALERT_LEVEL_HYSTERESIS,
         "smtp_configured": bool((smtp.get("password") or "").strip()),
         "last_premium": last_premium,
@@ -949,7 +959,8 @@ def main() -> None:
     print(f"Binance futures base → {BINANCE_FAPI_BASE}", flush=True)
     print(f"Binance market stream → {binance_ws_urls()[0]}", flush=True)
     print(
-        "Email alert → integer percent levels, "
+        "Email alert → even percent levels, "
+        f"step {ALERT_LEVEL_STEP:g} pct, "
         f"hysteresis {ALERT_LEVEL_HYSTERESIS:g} pct, "
         f"{'on' if cfg.get('enabled') else 'off'}, "
         f"{'SMTP ready' if smtp_ok else '需要填写 SMTP 授权码'}",
