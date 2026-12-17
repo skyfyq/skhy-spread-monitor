@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Syne:wght@600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="styles.css?v=20261217-integer-levels" />
+    <link rel="stylesheet" href="styles.css?v=20261217-even-2pct" />
   </head>
   <body>
     <div class="bg-grid" aria-hidden="true"></div>
@@ -95,18 +95,18 @@
         <div class="email-rules">
           <article class="email-rule up">
             <span class="email-rule-label">上涨到达</span>
-            <strong id="emailRuleUp">每 +1%</strong>
-            <span class="email-rule-desc">升到 37%、38%、39%… 各发一封</span>
+            <strong id="emailRuleUp">每 +2%</strong>
+            <span class="email-rule-desc">升到 40%、42%、44%… 各发一封</span>
           </article>
           <article class="email-rule mid">
             <span class="email-rule-label">当前所在</span>
             <strong id="emailRuleMid">—</strong>
-            <span class="email-rule-desc" id="emailRuleMidDesc">相邻整数之间不重复发信</span>
+            <span class="email-rule-desc" id="emailRuleMidDesc">奇数百分比不发信，同一偶数关卡 ±0.2% 内抖动不连发</span>
           </article>
           <article class="email-rule down">
             <span class="email-rule-label">下跌到达</span>
-            <strong id="emailRuleDown">每 −1%</strong>
-            <span class="email-rule-desc">落到 36%、35%、34%… 各发一封</span>
+            <strong id="emailRuleDown">每 −2%</strong>
+            <span class="email-rule-desc">落到 40%、38%、36%… 各发一封</span>
           </article>
         </div>
         <p class="email-alert-status" id="emailAlertStatus">加载中…</p>
@@ -119,6 +119,6 @@
       </p>
     </footer>
 
-    <script src="app.js?v=20261217-integer-levels"></script>
+    <script src="app.js?v=20261217-even-2pct"></script>
   </body>
 </html>

@@ -642,11 +642,26 @@
     }
   }
 
-  function premiumBracket(prem) {
+  function alertStep(stepPercent) {
+    const step = Number(stepPercent);
+    return Number.isFinite(step) && step > 0 ? step : 2;
+  }
+
+  function premiumBracket(prem, stepPercent) {
     if (prem == null || Number.isNaN(prem)) return null;
-    const lower = Math.floor(prem + 1e-9);
-    const upper = Math.ceil(prem - 1e-9);
-    return { lower, upper };
+    const span = alertStep(stepPercent);
+    const units = prem / span;
+    const nearest = Math.round(units);
+    if (Math.abs(prem - nearest * span) <= 1e-6) {
+      const level = nearest * span;
+      return { lower: level, upper: level };
+    }
+    const lower = Math.floor(units) * span;
+    return { lower, upper: lower + span };
+  }
+
+  function formatLevel(level) {
+    return String(Math.round(level));
   }
 
   async function refreshEmailStatus() {
@@ -657,20 +672,26 @@
       const s = await res.json();
       const premNum = s.last_premium == null ? null : Number(s.last_premium);
       const prem = premNum == null ? "—" : `${premNum.toFixed(2)}%`;
-      const bracket = premiumBracket(premNum);
+      const step = alertStep(s.step_percent);
+      if (el.emailRuleUp) el.emailRuleUp.textContent = `每 +${formatLevel(step)}%`;
+      if (el.emailRuleDown) el.emailRuleDown.textContent = `每 −${formatLevel(step)}%`;
+      const bracket = premiumBracket(premNum, step);
       let place = "—";
       if (bracket && el.emailRuleMid) {
-        if (bracket.lower === bracket.upper) {
-          el.emailRuleMid.textContent = `${bracket.lower}%`;
-          place = `正位于 ${bracket.lower}%`;
+        const lower = formatLevel(bracket.lower);
+        const upper = formatLevel(bracket.upper);
+        if (lower === upper) {
+          el.emailRuleMid.textContent = `${lower}%`;
+          place = `正位于 ${lower}%`;
         } else {
-          el.emailRuleMid.textContent = `${bracket.lower}% – ${bracket.upper}%`;
-          place = `${bracket.lower}% 与 ${bracket.upper}% 之间`;
+          el.emailRuleMid.textContent = `${lower}% – ${upper}%`;
+          place = `${lower}% 与 ${upper}% 之间`;
         }
       }
       const hyst = Number(s.hysteresis ?? 0.2);
       if (el.emailRuleMidDesc && Number.isFinite(hyst)) {
-        el.emailRuleMidDesc.textContent = `同一关卡 ±${hyst}% 内抖动不连发`;
+        el.emailRuleMidDesc.textContent =
+          `奇数百分比不发信，同一偶数关卡 ±${hyst}% 内抖动不连发`;
       }
 
       document.querySelectorAll(".email-rule").forEach((node) => {
@@ -707,7 +728,7 @@
       }
       el.emailAlertStatus.className = "email-alert-status ok";
       el.emailAlertStatus.textContent =
-        `监控中 · 每到达一个整数百分比发邮件 · 当前溢价 ${prem}（${place}）${recent}${err}`;
+        `监控中 · 每到达 ${formatLevel(step)} 个百分点的偶数关卡发邮件 · 当前溢价 ${prem}（${place}）${recent}${err}`;
     } catch (_) {
       el.emailAlertStatus.className = "email-alert-status warn";
       el.emailAlertStatus.textContent = "无法读取邮件警报状态";
