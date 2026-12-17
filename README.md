@@ -19,7 +19,7 @@ Web Service (see `render.yaml` for the Blueprint):
 - Build command: `pip install -r requirements.txt` (stdlib only; the file exists so Render detects Python)
 - Start command: `python server.py`
 - Env: `HOST=0.0.0.0` (Render injects `PORT`)
-- Optional email alerts: set `ALERT_*` and `SMTP_*` in the Render dashboard. Do not commit `alert_config.json`, real mailboxes, or SMTP passwords. `/api/alert-status` reports whether alerts are enabled and whether SMTP is configured. It does not include the recipient.
+- Optional email alerts: set `ALERT_ENABLED`, `ALERT_TO`, and `SMTP_*` (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_SSL`). Each time the ADR premium reaches an integer percent, up or down, the server sends one email. A sample that crosses several integers sends one email per level. Do not commit `alert_config.json`, real mailboxes, or SMTP passwords. `/api/alert-status` reports whether alerts are enabled, the integer-level rule, and whether SMTP is configured. It does not include the recipient.
 
 ## Prices
 

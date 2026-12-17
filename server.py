@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import smtplib
@@ -45,18 +46,23 @@ RANGES = {
 
 PRICE_REFRESH_SEC = 30
 HISTORY_REFRESH_SEC = 180
+# After an integer-level email, ignore that same level while premium stays
+# within this many percentage points of it. The next integer is 1 point away,
+# so this band cannot block a real move to a different level.
+ALERT_LEVEL_HYSTERESIS = 0.2
 
 _cache_lock = threading.Lock()
 _price_cache: dict = {"at": 0.0, "data": None, "error": None}
 _history_cache: dict[str, dict] = {}
 _alert_state: dict = {
-    "latched_low": False,
-    "latched_high": False,
+    "prev_premium": None,
+    "held_levels": {},
     "last_sent_at": 0.0,
     "last_error": None,
     "last_ok_at": 0.0,
     "last_premium": None,
-    "last_kind": None,
+    "last_level": None,
+    "last_direction": None,
 }
 _stop = threading.Event()
 _binance_rest_blocked_until = 0.0
@@ -86,15 +92,6 @@ def load_alert_config() -> dict:
         cfg["enabled"] = True
     if os.environ.get("ALERT_TO"):
         cfg["to"] = os.environ["ALERT_TO"].strip()
-    for key, env in (
-        ("low_threshold", "ALERT_LOW"),
-        ("high_threshold", "ALERT_HIGH"),
-        ("low_reset", "ALERT_LOW_RESET"),
-        ("high_reset", "ALERT_HIGH_RESET"),
-        ("cooldown_minutes", "ALERT_COOLDOWN_MINUTES"),
-    ):
-        if os.environ.get(env):
-            cfg[key] = float(os.environ[env]) if key != "cooldown_minutes" else int(float(os.environ[env]))
     smtp = dict(cfg.get("smtp") or {})
     if os.environ.get("SMTP_HOST"):
         smtp["host"] = os.environ["SMTP_HOST"].strip()
@@ -110,6 +107,16 @@ def load_alert_config() -> dict:
         smtp["ssl"] = True
     if smtp:
         cfg["smtp"] = smtp
+    # The integer-level rule replaced the old safe band. Drop leftover keys
+    # from alert_config.json so they cannot change alerts or the public status.
+    for obsolete in (
+        "low_threshold",
+        "high_threshold",
+        "low_reset",
+        "high_reset",
+        "cooldown_minutes",
+    ):
+        cfg.pop(obsolete, None)
     return cfg
 
 
@@ -117,8 +124,93 @@ def calc_premium(skhy: float, skhynix: float) -> float:
     return (skhy * 10 / skhynix - 1) * 100
 
 
+def _normalize_premium(value: float) -> float | None:
+    try:
+        premium = round(float(value), 6)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(premium):
+        return None
+    return premium
+
+
+def integer_levels_crossed(prev: float, curr: float) -> list[tuple[int, str]]:
+    """Integers arrived at while moving from prev to curr, in crossing order.
+
+    Upward: each integer k with prev < k <= curr.
+    Downward: each integer k with curr <= k < prev.
+    Landing on an integer counts. Leaving an integer that was already the
+    previous reading does not count as arriving there again.
+    """
+    prev_n = _normalize_premium(prev)
+    curr_n = _normalize_premium(curr)
+    if prev_n is None or curr_n is None or prev_n == curr_n:
+        return []
+    if curr_n > prev_n:
+        first = math.floor(prev_n) + 1
+        last = math.floor(curr_n)
+        return [(level, "up") for level in range(first, last + 1)]
+    first = math.ceil(curr_n)
+    last = math.ceil(prev_n) - 1
+    return [(level, "down") for level in range(last, first - 1, -1)]
+
+
+def select_level_alerts(
+    prev: float,
+    premium: float,
+    held: dict[int, str] | None = None,
+) -> tuple[list[tuple[int, str]], dict[int, str]]:
+    """Pick integer alerts for one premium update.
+
+    `held` maps a level to the direction already emailed. While premium stays
+    inside that level's hysteresis band, the level stays quiet — including a
+    cross that only reaches the near side of the band. The later sample that
+    leaves the band on the opposite side still sends the reverse alert, even
+    when the integer itself was crossed on the earlier quiet sample.
+    Continuing past the band in the same direction does not repeat the level.
+    A different integer is never suppressed by another level's latch.
+    """
+    latched = {int(level): direction for level, direction in (held or {}).items()}
+    alerts: dict[int, str] = {}
+
+    for level, direction in integer_levels_crossed(prev, premium):
+        latch = latched.get(level)
+        outside = abs(premium - level) >= ALERT_LEVEL_HYSTERESIS
+        if latch is not None and not outside:
+            continue
+        if latch is not None and direction == latch:
+            latched.pop(level, None)
+            continue
+        if latch is not None:
+            latched.pop(level, None)
+        alerts[level] = direction
+
+    # A cross swallowed inside the band becomes a real alert once premium
+    # is outside that band on the other side of the integer.
+    for level, direction in list(latched.items()):
+        if abs(premium - level) < ALERT_LEVEL_HYSTERESIS:
+            continue
+        latched.pop(level, None)
+        if direction == "up" and premium < level:
+            alerts[level] = "down"
+        elif direction == "down" and premium > level:
+            alerts[level] = "up"
+
+    ordered = sorted(alerts, reverse=premium < prev)
+    return [(level, alerts[level]) for level in ordered], latched
+
+
+def _direction_zh(direction: str) -> str:
+    return "上涨" if direction == "up" else "下跌"
+
+
 def send_alert_email(
-    cfg: dict, kind: str, premium: float, skhy: float, skhynix: float
+    cfg: dict,
+    level: int,
+    direction: str,
+    premium: float,
+    skhy: float,
+    skhynix: float,
 ) -> None:
     smtp = cfg.get("smtp") or {}
     user = (smtp.get("user") or "").strip()
@@ -129,27 +221,29 @@ def send_alert_email(
             "邮件未配置：请在 alert_config.json 填写 SMTP 授权码 (smtp.password)"
         )
 
-    low = float(cfg.get("low_threshold", 38))
-    high = float(cfg.get("high_threshold", 44))
+    direction_zh = _direction_zh(direction)
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     ten = skhy * 10
     spread = skhynix - ten
-
-    if kind == "low":
-        title = f"[SKHY警报] 溢价偏低 {premium:.2f}%（<{low:g}%）"
-        reason = f"ADR 溢价已跌破 {low:g}%（当前 {premium:.2f}%）"
-    else:
-        title = f"[SKHY警报] 溢价偏高 {premium:.2f}%（>{high:g}%）"
-        reason = f"ADR 溢价已升破 {high:g}%（当前 {premium:.2f}%）"
+    title = (
+        f"[SKHY警报] 溢价{direction_zh}到达 {level}%（当前 {premium:.2f}%）"
+    )
+    reason = (
+        f"ADR 溢价已{direction_zh}到达整数关卡 {level}%"
+        f"（当前 {premium:.2f}%）"
+    )
 
     body = (
         f"时间：{now}\n"
-        f"{reason}\n\n"
+        f"{reason}\n"
+        f"方向：{direction_zh}\n"
+        f"到达关卡：{level}%\n"
+        f"当前溢价：{premium:.2f}%\n\n"
         f"SKHY：{skhy:.4f}\n"
         f"10×SKHY：{ten:.4f}\n"
         f"SKHYNIX：{skhynix:.4f}\n"
         f"差价（SKHYNIX−10×SKHY）：{spread:.4f} USDT\n\n"
-        f"规则：溢价 < {low:g}% 或 > {high:g}% 报警\n"
+        f"规则：溢价每到达一个整数百分比关卡发一封邮件（上涨或下跌）\n"
         f"公式：溢价 = 10×SKHY / SKHYNIX − 1\n"
         f"来源：SKHY Spread Monitor\n"
     )
@@ -172,62 +266,70 @@ def send_alert_email(
             server.sendmail(user, [to_addr], msg.as_string())
 
 
+def _remember_sent_level(
+    held: dict[int, str], level: int, direction: str, premium: float
+) -> None:
+    if abs(premium - level) < ALERT_LEVEL_HYSTERESIS:
+        held[level] = direction
+    else:
+        held.pop(level, None)
+
+
 def check_email_alert(skhy: float, skhynix: float) -> None:
     cfg = load_alert_config()
-    if not cfg.get("enabled", False):
+    premium = _normalize_premium(calc_premium(skhy, skhynix))
+    if premium is None:
         return
-
-    premium = calc_premium(skhy, skhynix)
-    low = float(cfg.get("low_threshold", 38))
-    high = float(cfg.get("high_threshold", 44))
-    low_reset = float(cfg.get("low_reset", low + 0.5))
-    high_reset = float(cfg.get("high_reset", high - 0.5))
-    cooldown = float(cfg.get("cooldown_minutes", 30)) * 60
 
     with _cache_lock:
         _alert_state["last_premium"] = premium
-        latched_low = bool(_alert_state["latched_low"])
-        latched_high = bool(_alert_state["latched_high"])
-        last_sent = float(_alert_state["last_sent_at"] or 0.0)
+        if not cfg.get("enabled", False):
+            # Drop the anchor so enabling later does not mail the gap.
+            _alert_state["prev_premium"] = None
+            _alert_state["held_levels"] = {}
+            return
+        prev = _alert_state.get("prev_premium")
+        if prev is None:
+            _alert_state["prev_premium"] = premium
+            return
+        events, held = select_level_alerts(
+            float(prev), premium, _alert_state.get("held_levels") or {}
+        )
+        if not events:
+            _alert_state["prev_premium"] = premium
+            _alert_state["held_levels"] = held
+            return
+        retry_from = float(prev)
 
-    # Clear latches once premium returns to the middle band.
-    if premium >= low_reset:
+    for level, direction in events:
+        try:
+            send_alert_email(cfg, level, direction, premium, skhy, skhynix)
+        except Exception as exc:
+            with _cache_lock:
+                _alert_state["prev_premium"] = retry_from
+                _alert_state["held_levels"] = dict(held)
+                _alert_state["last_error"] = str(exc)
+            print(f"[alert] email failed: {redact_emails(str(exc))}", flush=True)
+            return
+        _remember_sent_level(held, level, direction, premium)
+        retry_from = float(level)
+        now = time.time()
         with _cache_lock:
-            _alert_state["latched_low"] = False
-        latched_low = False
-    if premium <= high_reset:
-        with _cache_lock:
-            _alert_state["latched_high"] = False
-        latched_high = False
-
-    kind = None
-    if premium < low and not latched_low:
-        kind = "low"
-    elif premium > high and not latched_high:
-        kind = "high"
-    else:
-        return
-
-    now = time.time()
-    if now - last_sent < cooldown:
-        return
-
-    try:
-        send_alert_email(cfg, kind, premium, skhy, skhynix)
-        with _cache_lock:
-            if kind == "low":
-                _alert_state["latched_low"] = True
-            else:
-                _alert_state["latched_high"] = True
+            _alert_state["prev_premium"] = retry_from
+            _alert_state["held_levels"] = dict(held)
             _alert_state["last_sent_at"] = now
             _alert_state["last_ok_at"] = now
-            _alert_state["last_kind"] = kind
+            _alert_state["last_level"] = level
+            _alert_state["last_direction"] = direction
             _alert_state["last_error"] = None
-        print(f"[alert] email sent ({kind}): premium={premium:.2f}%", flush=True)
-    except Exception as exc:
-        with _cache_lock:
-            _alert_state["last_error"] = str(exc)
-        print(f"[alert] email failed: {exc}", flush=True)
+        print(
+            f"[alert] email sent ({direction} {level}%): premium={premium:.2f}%",
+            flush=True,
+        )
+
+    with _cache_lock:
+        _alert_state["prev_premium"] = premium
+        _alert_state["held_levels"] = dict(held)
 
 
 def redact_emails(value: object) -> object:
@@ -242,22 +344,24 @@ def alert_status_payload() -> dict:
     cfg = load_alert_config()
     smtp = cfg.get("smtp") or {}
     with _cache_lock:
-        state = dict(_alert_state)
+        last_premium = _alert_state.get("last_premium")
+        last_level = _alert_state.get("last_level")
+        last_direction = _alert_state.get("last_direction")
+        last_sent_at = _alert_state.get("last_sent_at")
+        last_ok_at = _alert_state.get("last_ok_at")
+        last_error = _alert_state.get("last_error")
     return {
         "enabled": bool(cfg.get("enabled")),
-        "low_threshold": cfg.get("low_threshold", 38),
-        "high_threshold": cfg.get("high_threshold", 44),
-        "low_reset": cfg.get("low_reset", 38.5),
-        "high_reset": cfg.get("high_reset", 43.5),
-        "cooldown_minutes": cfg.get("cooldown_minutes", 30),
+        "rule": "integer_level",
+        "step_percent": 1,
+        "hysteresis": ALERT_LEVEL_HYSTERESIS,
         "smtp_configured": bool((smtp.get("password") or "").strip()),
-        "latched_low": state.get("latched_low"),
-        "latched_high": state.get("latched_high"),
-        "last_premium": state.get("last_premium"),
-        "last_kind": state.get("last_kind"),
-        "last_sent_at": state.get("last_sent_at"),
-        "last_ok_at": state.get("last_ok_at"),
-        "last_error": redact_emails(state.get("last_error")),
+        "last_premium": last_premium,
+        "last_level": last_level,
+        "last_direction": last_direction,
+        "last_sent_at": last_sent_at,
+        "last_ok_at": last_ok_at,
+        "last_error": redact_emails(last_error),
     }
 
 
@@ -845,9 +949,10 @@ def main() -> None:
     print(f"Binance futures base → {BINANCE_FAPI_BASE}", flush=True)
     print(f"Binance market stream → {binance_ws_urls()[0]}", flush=True)
     print(
-        f"Email alert → {cfg.get('to')} @ <{cfg.get('low_threshold', 38)}% "
-        f"or >{cfg.get('high_threshold', 44)}% "
-        f"({'SMTP ready' if smtp_ok else '需要填写 SMTP 授权码'})",
+        "Email alert → integer percent levels, "
+        f"hysteresis {ALERT_LEVEL_HYSTERESIS:g} pct, "
+        f"{'on' if cfg.get('enabled') else 'off'}, "
+        f"{'SMTP ready' if smtp_ok else '需要填写 SMTP 授权码'}",
         flush=True,
     )
     print("Ctrl+C to stop", flush=True)

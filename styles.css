@@ -414,22 +414,22 @@ footer {
   font-size: 0.68rem;
 }
 
-.email-rule.low {
+.email-rule.up {
+  border-color: rgba(13, 143, 122, 0.35);
+  background: linear-gradient(180deg, rgba(13, 143, 122, 0.1), #fff);
+}
+
+.email-rule.up strong {
+  color: var(--teal);
+}
+
+.email-rule.down {
   border-color: rgba(196, 92, 26, 0.35);
   background: linear-gradient(180deg, rgba(196, 92, 26, 0.1), #fff);
 }
 
-.email-rule.low strong {
+.email-rule.down strong {
   color: var(--amber);
-}
-
-.email-rule.high {
-  border-color: rgba(180, 35, 24, 0.28);
-  background: linear-gradient(180deg, rgba(180, 35, 24, 0.08), #fff);
-}
-
-.email-rule.high strong {
-  color: var(--warn);
 }
 
 .email-rule.mid {

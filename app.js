@@ -32,9 +32,10 @@
     tooltip: document.getElementById("chartTooltip"),
     chartMeta: document.getElementById("chartMeta"),
     emailAlertStatus: document.getElementById("emailAlertStatus"),
-    emailRuleLow: document.getElementById("emailRuleLow"),
+    emailRuleUp: document.getElementById("emailRuleUp"),
     emailRuleMid: document.getElementById("emailRuleMid"),
-    emailRuleHigh: document.getElementById("emailRuleHigh"),
+    emailRuleDown: document.getElementById("emailRuleDown"),
+    emailRuleMidDesc: document.getElementById("emailRuleMidDesc"),
   };
 
   const state = {
@@ -641,33 +642,57 @@
     }
   }
 
+  function premiumBracket(prem) {
+    if (prem == null || Number.isNaN(prem)) return null;
+    const lower = Math.floor(prem + 1e-9);
+    const upper = Math.ceil(prem - 1e-9);
+    return { lower, upper };
+  }
+
   async function refreshEmailStatus() {
     if (!el.emailAlertStatus) return;
     try {
       const res = await fetch("/api/alert-status", { cache: "no-store" });
       if (!res.ok) throw new Error("status failed");
       const s = await res.json();
-      const low = Number(s.low_threshold ?? 38);
-      const high = Number(s.high_threshold ?? 44);
       const premNum = s.last_premium == null ? null : Number(s.last_premium);
       const prem = premNum == null ? "—" : `${premNum.toFixed(2)}%`;
-
-      if (el.emailRuleLow) el.emailRuleLow.textContent = `< ${low}%`;
-      if (el.emailRuleHigh) el.emailRuleHigh.textContent = `> ${high}%`;
-      if (el.emailRuleMid) el.emailRuleMid.textContent = `${low}% – ${high}%`;
+      const bracket = premiumBracket(premNum);
+      let place = "—";
+      if (bracket && el.emailRuleMid) {
+        if (bracket.lower === bracket.upper) {
+          el.emailRuleMid.textContent = `${bracket.lower}%`;
+          place = `正位于 ${bracket.lower}%`;
+        } else {
+          el.emailRuleMid.textContent = `${bracket.lower}% – ${bracket.upper}%`;
+          place = `${bracket.lower}% 与 ${bracket.upper}% 之间`;
+        }
+      }
+      const hyst = Number(s.hysteresis ?? 0.2);
+      if (el.emailRuleMidDesc && Number.isFinite(hyst)) {
+        el.emailRuleMidDesc.textContent = `同一关卡 ±${hyst}% 内抖动不连发`;
+      }
 
       document.querySelectorAll(".email-rule").forEach((node) => {
         node.classList.remove("is-active");
       });
-      if (premNum != null) {
-        if (premNum < low) {
-          document.querySelector(".email-rule.low")?.classList.add("is-active");
-        } else if (premNum > high) {
-          document.querySelector(".email-rule.high")?.classList.add("is-active");
-        } else {
-          document.querySelector(".email-rule.mid")?.classList.add("is-active");
-        }
+      if (s.last_direction === "up") {
+        document.querySelector(".email-rule.up")?.classList.add("is-active");
+      } else if (s.last_direction === "down") {
+        document.querySelector(".email-rule.down")?.classList.add("is-active");
+      } else if (premNum != null) {
+        document.querySelector(".email-rule.mid")?.classList.add("is-active");
       }
+
+      let recent = "";
+      if (
+        s.last_level != null &&
+        (s.last_direction === "up" || s.last_direction === "down")
+      ) {
+        const dir = s.last_direction === "up" ? "上涨" : "下跌";
+        recent = ` · 最近${dir}到达 ${Number(s.last_level)}%`;
+      }
+      const err = s.last_error ? ` · 最近错误：${s.last_error}` : "";
 
       if (!s.enabled) {
         el.emailAlertStatus.className = "email-alert-status warn";
@@ -677,18 +702,12 @@
       if (!s.smtp_configured) {
         el.emailAlertStatus.className = "email-alert-status warn";
         el.emailAlertStatus.textContent =
-          `规则已启用，但尚未填写 SMTP 授权码 · 当前溢价 ${prem}`;
+          `规则已启用，但尚未填写 SMTP 授权码 · 当前溢价 ${prem}（${place}）${err}`;
         return;
       }
       el.emailAlertStatus.className = "email-alert-status ok";
-      let zone = "安全区间";
-      if (premNum != null) {
-        if (premNum < low) zone = "偏低报警区";
-        else if (premNum > high) zone = "偏高报警区";
-      }
       el.emailAlertStatus.textContent =
-        `监控中 · 当前溢价 ${prem}（${zone}）` +
-        (s.last_error ? ` · 最近错误：${s.last_error}` : "");
+        `监控中 · 每到达一个整数百分比发邮件 · 当前溢价 ${prem}（${place}）${recent}${err}`;
     } catch (_) {
       el.emailAlertStatus.className = "email-alert-status warn";
       el.emailAlertStatus.textContent = "无法读取邮件警报状态";
