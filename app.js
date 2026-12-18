@@ -32,9 +32,9 @@
     tooltip: document.getElementById("chartTooltip"),
     chartMeta: document.getElementById("chartMeta"),
     emailAlertStatus: document.getElementById("emailAlertStatus"),
-    emailRuleUp: document.getElementById("emailRuleUp"),
+    emailRuleLow: document.getElementById("emailRuleLow"),
     emailRuleMid: document.getElementById("emailRuleMid"),
-    emailRuleDown: document.getElementById("emailRuleDown"),
+    emailRuleHigh: document.getElementById("emailRuleHigh"),
     emailRuleMidDesc: document.getElementById("emailRuleMidDesc"),
   };
 
@@ -642,78 +642,43 @@
     }
   }
 
-  function alertStep(stepPercent) {
-    const step = Number(stepPercent);
-    return Number.isFinite(step) && step > 0 ? step : 2;
-  }
-
-  function premiumBracket(prem, stepPercent) {
-    if (prem == null || Number.isNaN(prem)) return null;
-    const span = alertStep(stepPercent);
-    const units = prem / span;
-    const nearest = Math.round(units);
-    if (Math.abs(prem - nearest * span) <= 1e-6) {
-      const level = nearest * span;
-      return { lower: level, upper: level };
-    }
-    const lower = Math.floor(units) * span;
-    return { lower, upper: lower + span };
-  }
-
-  function formatLevel(level) {
-    return String(Math.round(level));
-  }
-
   async function refreshEmailStatus() {
     if (!el.emailAlertStatus) return;
     try {
       const res = await fetch("/api/alert-status", { cache: "no-store" });
       if (!res.ok) throw new Error("status failed");
       const s = await res.json();
+      const low = Number(s.low_threshold ?? 40);
+      const high = Number(s.high_threshold ?? 45);
+      const lowReset = Number(s.low_reset ?? low + 0.5);
+      const highReset = Number(s.high_reset ?? high - 0.5);
       const premNum = s.last_premium == null ? null : Number(s.last_premium);
       const prem = premNum == null ? "—" : `${premNum.toFixed(2)}%`;
-      const step = alertStep(s.step_percent);
-      if (el.emailRuleUp) el.emailRuleUp.textContent = `每 +${formatLevel(step)}%`;
-      if (el.emailRuleDown) el.emailRuleDown.textContent = `每 −${formatLevel(step)}%`;
-      const bracket = premiumBracket(premNum, step);
-      let place = "—";
-      if (bracket && el.emailRuleMid) {
-        const lower = formatLevel(bracket.lower);
-        const upper = formatLevel(bracket.upper);
-        if (lower === upper) {
-          el.emailRuleMid.textContent = `${lower}%`;
-          place = `正位于 ${lower}%`;
-        } else {
-          el.emailRuleMid.textContent = `${lower}% – ${upper}%`;
-          place = `${lower}% 与 ${upper}% 之间`;
-        }
-      }
-      const hyst = Number(s.hysteresis ?? 0.2);
-      if (el.emailRuleMidDesc && Number.isFinite(hyst)) {
+
+      if (el.emailRuleLow) el.emailRuleLow.textContent = `< ${low}%`;
+      if (el.emailRuleHigh) el.emailRuleHigh.textContent = `> ${high}%`;
+      if (el.emailRuleMid) el.emailRuleMid.textContent = `${low}% – ${high}%`;
+      if (
+        el.emailRuleMidDesc &&
+        Number.isFinite(lowReset) &&
+        Number.isFinite(highReset)
+      ) {
         el.emailRuleMidDesc.textContent =
-          `奇数百分比不发信，同一偶数关卡 ±${hyst}% 内抖动不连发`;
+          `此区间不发邮件，回到 ${lowReset}% / ${highReset}% 后解除锁定`;
       }
 
       document.querySelectorAll(".email-rule").forEach((node) => {
         node.classList.remove("is-active");
       });
-      if (s.last_direction === "up") {
-        document.querySelector(".email-rule.up")?.classList.add("is-active");
-      } else if (s.last_direction === "down") {
-        document.querySelector(".email-rule.down")?.classList.add("is-active");
-      } else if (premNum != null) {
-        document.querySelector(".email-rule.mid")?.classList.add("is-active");
+      if (premNum != null) {
+        if (premNum < low) {
+          document.querySelector(".email-rule.low")?.classList.add("is-active");
+        } else if (premNum > high) {
+          document.querySelector(".email-rule.high")?.classList.add("is-active");
+        } else {
+          document.querySelector(".email-rule.mid")?.classList.add("is-active");
+        }
       }
-
-      let recent = "";
-      if (
-        s.last_level != null &&
-        (s.last_direction === "up" || s.last_direction === "down")
-      ) {
-        const dir = s.last_direction === "up" ? "上涨" : "下跌";
-        recent = ` · 最近${dir}到达 ${Number(s.last_level)}%`;
-      }
-      const err = s.last_error ? ` · 最近错误：${s.last_error}` : "";
 
       if (!s.enabled) {
         el.emailAlertStatus.className = "email-alert-status warn";
@@ -723,12 +688,18 @@
       if (!s.smtp_configured) {
         el.emailAlertStatus.className = "email-alert-status warn";
         el.emailAlertStatus.textContent =
-          `规则已启用，但尚未填写 SMTP 授权码 · 当前溢价 ${prem}（${place}）${err}`;
+          `规则已启用，但尚未填写 SMTP 授权码 · 当前溢价 ${prem}`;
         return;
       }
       el.emailAlertStatus.className = "email-alert-status ok";
+      let zone = "安全区间";
+      if (premNum != null) {
+        if (premNum < low) zone = "偏低报警区";
+        else if (premNum > high) zone = "偏高报警区";
+      }
+      const err = s.last_error ? ` · 最近错误：${s.last_error}` : "";
       el.emailAlertStatus.textContent =
-        `监控中 · 每到达 ${formatLevel(step)} 个百分点的偶数关卡发邮件 · 当前溢价 ${prem}（${place}）${recent}${err}`;
+        `监控中 · 当前溢价 ${prem}（${zone}）${err}`;
     } catch (_) {
       el.emailAlertStatus.className = "email-alert-status warn";
       el.emailAlertStatus.textContent = "无法读取邮件警报状态";
